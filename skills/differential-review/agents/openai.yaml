@@ -1,0 +1,6 @@
+interface:
+  display_name: "Differential Review"
+  short_description: "Review code changes for security regressions and impact"
+  icon_small: ""
+  icon_large: ""
+  brand_color: "#D83A34"

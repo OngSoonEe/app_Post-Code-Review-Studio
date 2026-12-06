@@ -1,14 +1,13 @@
 {
   "name": "post-code-review-studio",
-  "version": "2.0.0",
-  "description": "Guided post-code-change verification studio & CLI orchestrator (c4-diff, diff-walkthrough, differential-review)",
+  "version": "3.0.0",
+  "description": "Interactive code-change review, verification & learning companion",
   "type": "module",
   "scripts": {
     "start": "python3 server.py --port 8420 --open",
     "serve": "python3 server.py --port 8420",
     "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview"
+    "build": "vite build"
   },
   "devDependencies": {
     "vite": "^6.0.0"

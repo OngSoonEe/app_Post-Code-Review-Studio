@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Production local server & Git/PCR backend for Post-Code Review Studio.
+"""Local Git, Test-Evidence & Context Server for Post-Code Review Studio (v3).
 
-Bridges the browser UI directly to `orchestrator/pcr.py` and local Git repositories
-with zero external Python package dependencies (Python 3.9+ stdlib only).
+Zero external Python dependencies (Python 3.9+ stdlib + git).
+Designed for understanding, verifying, and learning from code changes:
+  - Commit history selector ("1..N versions earlier" or custom commit range)
+  - Live diffstat preview (files & +lines/-lines) BEFORE starting review
+  - Read-only repo file/tree reader so the Co-Pilot Chat can inspect any file in the repo
+  - Passive test/coverage/CI artifact discovery (reads existing logs, JUnit XML,
+    coverage.xml, lcov.info, .github/workflows, test scripts — never forces user to run tests)
 
 Usage:
   python3 server.py [--repo /path/to/git/repo] [--host 127.0.0.1] [--port 8420] [--open]
 """
 import argparse
-import datetime
 import functools
+import glob
 import http.server
 import json
 import mimetypes
@@ -21,9 +26,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import xml.etree.ElementTree as ET
 
 APP_ROOT = os.path.dirname(os.path.abspath(__file__))
-PCR_SCRIPT = os.path.join(APP_ROOT, "orchestrator", "pcr.py")
 
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/javascript", ".mjs")
@@ -31,7 +36,7 @@ mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("image/svg+xml", ".svg")
 
 
-def run_cmd(cmd, cwd, timeout=30, env=None):
+def run_cmd(cmd, cwd, timeout=25):
     try:
         proc = subprocess.run(
             cmd,
@@ -39,258 +44,395 @@ def run_cmd(cmd, cwd, timeout=30, env=None):
             capture_output=True,
             text=True,
             timeout=timeout,
-            env=env,
         )
         return proc.returncode, proc.stdout, proc.stderr
     except FileNotFoundError as exc:
         return 127, "", f"Executable not found: {exc}"
     except subprocess.TimeoutExpired:
-        return 124, "", f"Command timed out after {timeout}s" 
+        return 124, "", f"Command timed out after {timeout}s"
 
 
 def git_cmd(repo, *args, timeout=20):
     return run_cmd(["git", *args], cwd=repo, timeout=timeout)
 
 
-def get_commit_meta(repo, ref):
-    rc, out, _ = git_cmd(repo, "show", "-s", "--format=%H|%h|%s|%an|%ad", "--date=short", ref)
-    if rc != 0 or not out.strip():
-        return {"sha": ref, "short": ref[:8], "subject": "", "author": "", "date": ""}
-    parts = out.strip().splitlines()[0].split("|", 4)
-    while len(parts) < 5:
-        parts.append("")
+def resolve_git_repo(path_str):
+    cand = os.path.abspath(os.path.expanduser(path_str or "."))
+    if not os.path.isdir(cand):
+        raise ValueError(f"Directory does not exist: {cand}")
+    rc, top, err = git_cmd(cand, "rev-parse", "--show-toplevel")
+    if rc != 0:
+        raise ValueError(f"Not a Git repository: {err.strip() or cand}")
+    return top.strip()
+
+
+def get_commit_history(repo, limit=30):
+    """Returns recent commits on HEAD so user can pick 'N versions earlier'."""
+    rc, branch_out, _ = git_cmd(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    branch = branch_out.strip() if rc == 0 else "HEAD"
+
+    rc, log_out, err = git_cmd(
+        repo,
+        "log",
+        f"-n{int(limit)}",
+        "--format=%H|%h|%s|%an|%ad|%ar",
+        "--date=short",
+    )
+    if rc != 0:
+        raise ValueError(err.strip() or "Failed to read git log")
+
+    commits = []
+    for idx, line in enumerate(log_out.strip().splitlines()):
+        parts = line.split("|", 5)
+        while len(parts) < 6:
+            parts.append("")
+        commits.append(
+            {
+                "stepsBack": idx,
+                "sha": parts[0],
+                "short": parts[1],
+                "subject": parts[2],
+                "author": parts[3],
+                "date": parts[4],
+                "relTime": parts[5],
+            }
+        )
+
+    # Check working tree uncommitted changes too
+    _, status_out, _ = git_cmd(repo, "status", "--porcelain")
+    dirty_count = len([l for l in status_out.splitlines() if l.strip()])
+
     return {
-        "sha": parts[0],
-        "short": parts[1],
-        "subject": parts[2],
-        "author": parts[3],
-        "date": parts[4],
+        "repo": repo,
+        "repoName": os.path.basename(repo),
+        "branch": branch,
+        "commits": commits,
+        "dirtyFilesCount": dirty_count,
     }
 
 
-def extract_symbols_and_imports(source_text, path):
-    """Lightweight deterministic symbol & import extractor for Python, JS/TS, Go, Rust, Solidity."""
-    if not source_text:
-        return {"symbols": [], "imports": []}
-    symbols = []
-    imports = []
-    ext = os.path.splitext(path)[1].lower()
-
-    for line in source_text.splitlines():
-        s = line.strip()
-        if ext == ".py":
-            m_fn = re.match(r"^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", s)
-            m_cls = re.match(r"^class\s+([A-Za-z_][A-Za-z0-9_]*)", s)
-            m_imp = re.match(r"^(?:from\s+([A-Za-z0-9_.]+)\s+import|import\s+([A-Za-z0-9_.]+))", s)
-            if m_fn:
-                symbols.append(m_fn.group(1))
-            elif m_cls:
-                symbols.append(m_cls.group(1))
-            elif m_imp:
-                imports.append(m_imp.group(1) or m_imp.group(2))
-        elif ext in (".js", ".jsx", ".ts", ".tsx", ".mjs"):
-            m_fn = re.match(r"^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class)\s+([A-Za-z0-9_$]+)", s)
-            m_const = re.match(r"^(?:export\s+)?const\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s*)?\(", s)
-            m_imp = re.search(r"""from\s+['"]([^'"]+)['"]""", s)
-            if m_fn:
-                symbols.append(m_fn.group(1))
-            elif m_const:
-                symbols.append(m_const.group(1))
-            if m_imp:
-                imports.append(m_imp.group(1))
-        elif ext == ".go":
-            m_fn = re.match(r"^func\s+(?:\([^)]+\)\s+)?([A-Za-z0-9_]+)\s*\(", s)
-            if m_fn:
-                symbols.append(m_fn.group(1))
-        elif ext == ".rs":
-            m_fn = re.match(r"^(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)", s)
-            if m_fn:
-                symbols.append(m_fn.group(1))
-        elif ext == ".sol":
-            m_fn = re.match(r"^function\s+([A-Za-z0-9_]+)\s*\(", s)
-            if m_fn:
-                symbols.append(m_fn.group(1))
-
-    return {
-        "symbols": list(dict.fromkeys(symbols))[:25],
-        "imports": list(dict.fromkeys(imports))[:25],
-    }
-
-
-def detect_test_command(repo, context_files):
-    test_paths = [c["path"] for c in context_files if "test" in c["path"].lower()]
-    if os.path.exists(os.path.join(repo, "pyproject.toml")) or os.path.exists(os.path.join(repo, "pytest.ini")):
-        target = " ".join(test_paths[:4]) if test_paths else ""
-        return f"pytest {target} -q".strip()
-    if any(p.endswith(".py") for p in test_paths):
-        return f"python3 -m unittest discover -s tests" if os.path.isdir(os.path.join(repo, "tests")) else f"python3 -m unittest {' '.join(test_paths[:3])}"
-    if os.path.exists(os.path.join(repo, "package.json")):
-        return "npm test"
-    if os.path.exists(os.path.join(repo, "go.mod")):
-        return "go test ./..."
-    if os.path.exists(os.path.join(repo, "Cargo.toml")):
-        return "cargo test"
-    return ""
-
-
-def enrich_repo_analysis(repo, base, head, components, context_files):
-    """Collects caller counts (blast radius) and git blame on removed lines per component."""
-    enrichment = {}
-    for comp in components:
-        path = comp["path"]
-        rc_b, before_src, _ = git_cmd(repo, "show", f"{base}:{path}")
-        rc_a, after_src, _ = git_cmd(repo, "show", f"{head}:{path}")
-        before_info = extract_symbols_and_imports(before_src if rc_b == 0 else "", path)
-        after_info = extract_symbols_and_imports(after_src if rc_a == 0 else "", path)
-
-        # Count callers across repo for top modified/present symbols
-        target_syms = after_info["symbols"][:5] or before_info["symbols"][:5]
-        caller_counts = {}
-        total_callers = 0
-        for sym in target_syms:
-            if len(sym) < 3:
-                continue
-            rc_g, grep_out, _ = git_cmd(repo, "grep", "-l", sym)
-            if rc_g == 0 and grep_out.strip():
-                files_calling = [f for f in grep_out.strip().splitlines() if f != path]
-                caller_counts[sym] = len(files_calling)
-                total_callers = max(total_callers, len(files_calling))
-
-        # Check git log context for this file prior to head
-        rc_l, log_out, _ = git_cmd(repo, "log", "-n", "3", "--oneline", base, "--", path)
-        recent_history = log_out.strip().splitlines() if rc_l == 0 and log_out.strip() else []
-
-        enrichment[path] = {
-            "beforeSymbols": before_info["symbols"],
-            "afterSymbols": after_info["symbols"],
-            "beforeImports": before_info["imports"],
-            "afterImports": after_info["imports"],
-            "callerCounts": caller_counts,
-            "maxCallers": total_callers,
-            "history": recent_history,
-        }
-    return enrichment
-
-
-def evaluate_gates_from_disk(repo, out_dir, state):
-    # Mirrors orchestrator/pcr.py stage1_done, stage2_done, stage3_done
-    diff_md_path = os.path.join(out_dir, "diff.component.md")
-    s1_ok, s1_why = False, "diff.component.md missing"
-    if os.path.exists(diff_md_path):
-        txt = open(diff_md_path, "r", encoding="utf-8").read()
-        if "## Summary" not in txt:
-            s1_why = "no ## Summary section"
-        elif len(txt.split("## Summary", 1)[1].strip()) < 20:
-            s1_why = "## Summary is empty (< 20 chars)"
-        else:
-            s1_ok, s1_why = True, "ok"
-
-    pend = [c["path"] for c in state.get("components", []) if c.get("status") == "pending"]
-    s2_ok = len(pend) == 0
-    s2_why = "ok" if s2_ok else f"{len(pend)} pending"
-
-    s3 = state.get("stage3") or {}
-    missing = [k for k in ("cmd", "verdict") if not s3.get(k)]
-    if missing:
-        s3_ok, s3_why = False, f"missing {', '.join(missing)}"
-    elif not s3.get("verified"):
-        s3_ok, s3_why = False, "not verified (run verify3)"
+def preview_diff_range(repo, base, head="HEAD"):
+    """Returns file list + additions/deletions + commit list between base and head before starting review."""
+    if head == "WORKTREE":
+        rc_ns, ns_out, err = git_cmd(repo, "diff", "--name-status", base)
+        rc_num, num_out, _ = git_cmd(repo, "diff", "--numstat", base)
+        commits_between = [{"short": "WORKTREE", "subject": "Uncommitted working tree changes", "author": "local", "date": "now"}]
     else:
-        s3_ok, s3_why = True, "ok"
+        rc_ns, ns_out, err = git_cmd(repo, "diff", "--name-status", base, head)
+        if rc_ns != 0:
+            raise ValueError(err.strip() or f"Invalid range {base}..{head}")
+        rc_num, num_out, _ = git_cmd(repo, "diff", "--numstat", base, head)
+        _, log_out, _ = git_cmd(repo, "log", "--oneline", "--format=%h|%s|%an|%ad", "--date=short", f"{base}..{head}")
+        commits_between = []
+        for l in log_out.strip().splitlines():
+            p = l.split("|", 3)
+            if len(p) == 4:
+                commits_between.append({"short": p[0], "subject": p[1], "author": p[2], "date": p[3]})
+
+    status_map = {}
+    for line in ns_out.strip().splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3 and parts[0].startswith("R"):
+            status_map[parts[2]] = {"change": "R", "oldPath": parts[1]}
+        elif len(parts) >= 2:
+            status_map[parts[1]] = {"change": parts[0][0], "oldPath": parts[1]}
+
+    files = []
+    total_add = 0
+    total_del = 0
+    for line in num_out.strip().splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        add_s, del_s, raw_path = parts[0], parts[1], parts[2]
+        # Handle rename path formatting like src/{old => new}.py
+        if "=>" in raw_path:
+            raw_path = re.sub(r"\{[^}]*=>\s*([^}]*)\}", r"\1", raw_path).replace("//", "/")
+            if " => " in raw_path:
+                raw_path = raw_path.split(" => ")[-1]
+        add_n = int(add_s) if add_s.isdigit() else 0
+        del_n = int(del_s) if del_s.isdigit() else 0
+        total_add += add_n
+        total_del += del_n
+        st = status_map.get(raw_path, {"change": "M", "oldPath": raw_path})
+        files.append(
+            {
+                "path": raw_path,
+                "oldPath": st["oldPath"],
+                "change": st["change"],
+                "additions": add_n,
+                "deletions": del_n,
+            }
+        )
 
     return {
-        "stage1": {"ok": s1_ok, "reason": s1_why},
-        "stage2": {"ok": s2_ok, "reason": s2_why},
-        "stage3": {"ok": s3_ok, "reason": s3_why},
-        "allPassed": s1_ok and s2_ok and s3_ok,
-    }
-
-
-def assemble_session_payload(repo):
-    repo = os.path.abspath(repo)
-    od = os.path.join(repo, ".post-change-review")
-    state_path = os.path.join(od, "state.json")
-    if not os.path.exists(state_path):
-        raise FileNotFoundError(f"No .post-change-review/state.json found in {repo}")
-
-    state = json.load(open(state_path, "r", encoding="utf-8"))
-    base = state["base"]
-    head = state["head"]
-
-    _, raw_diff, _ = git_cmd(repo, "diff", base, head, timeout=30)
-    base_meta = get_commit_meta(repo, base)
-    head_meta = get_commit_meta(repo, head)
-
-    diff_md_path = os.path.join(od, "diff.component.md")
-    diff_md = open(diff_md_path, "r", encoding="utf-8").read() if os.path.exists(diff_md_path) else ""
-
-    report_md_path = os.path.join(od, "post-change-review.md")
-    report_md = open(report_md_path, "r", encoding="utf-8").read() if os.path.exists(report_md_path) else ""
-
-    enrichment = enrich_repo_analysis(repo, base, head, state.get("components", []), state.get("context_files", []))
-    suggested_cmd = state.get("stage3", {}).get("cmd") or detect_test_command(repo, state.get("context_files", []))
-
-    return {
-        "sourceType": "server",
         "repo": repo,
         "repoName": os.path.basename(repo),
         "base": base,
         "head": head,
-        "baseMeta": base_meta,
-        "headMeta": head_meta,
-        "generated": state.get("generated", ""),
-        "components": state.get("components", []),
-        "contextFiles": state.get("context_files", []),
-        "stage3": state.get("stage3") or {"cmd": suggested_cmd, "verdict": "", "cov": "", "verified": False},
-        "suggestedTestCmd": suggested_cmd,
-        "rawDiff": raw_diff,
-        "diffComponentMd": diff_md,
-        "postChangeReviewMd": report_md,
-        "enrichment": enrichment,
-        "gates": evaluate_gates_from_disk(repo, od, state),
+        "commitsCount": len(commits_between),
+        "commits": commits_between,
+        "filesCount": len(files),
+        "totalAdditions": total_add,
+        "totalDeletions": total_del,
+        "files": files,
     }
 
 
-def inspect_repo(repo_path):
-    repo = os.path.abspath(os.path.expanduser(repo_path))
-    if not os.path.isdir(repo):
-        raise ValueError(f"Directory does not exist: {repo}")
-    rc, top, err = git_cmd(repo, "rev-parse", "--show-toplevel")
-    if rc != 0:
-        raise ValueError(f"Not a git repository: {err.strip() or repo}")
-    repo = top.strip()
+def detect_repo_overview(repo):
+    """Summarizes languages, frameworks, and top-level layout for unfamiliar reviewers & Co-Pilot context."""
+    rc, tracked, _ = git_cmd(repo, "ls-files")
+    file_list = tracked.strip().splitlines() if rc == 0 else []
+    ext_counts = {}
+    top_dirs = set()
+    for f in file_list:
+        if "/" in f:
+            top_dirs.add(f.split("/", 1)[0])
+        ext = os.path.splitext(f)[1].lower()
+        if ext:
+            ext_counts[ext] = ext_counts.get(ext, 0) + 1
 
-    _, branch_out, _ = git_cmd(repo, "rev-parse", "--abbrev-ref", "HEAD")
-    current_branch = branch_out.strip() or "HEAD"
+    lang_map = {
+        ".py": "Python",
+        ".ts": "TypeScript",
+        ".tsx": "TypeScript (React)",
+        ".js": "JavaScript",
+        ".jsx": "JavaScript (React)",
+        ".go": "Go",
+        ".rs": "Rust",
+        ".java": "Java",
+        ".sol": "Solidity",
+        ".rb": "Ruby",
+        ".cpp": "C++",
+        ".c": "C",
+        ".cs": "C#",
+        ".vue": "Vue",
+        ".svelte": "Svelte",
+    }
+    languages = []
+    for ext, cnt in sorted(ext_counts.items(), key=lambda x: -x[1]):
+        if ext in lang_map and lang_map[ext] not in languages:
+            languages.append(lang_map[ext])
 
-    # Determine default base ref
-    default_base = "HEAD~1"
-    for cand in ("main", "master", "origin/main", "origin/master"):
-        if cand != current_branch:
-            rc_mb, mb_out, _ = git_cmd(repo, "merge-base", cand, "HEAD")
-            if rc_mb == 0 and mb_out.strip():
-                sh_mb = mb_out.strip()
-                _, head_sha, _ = git_cmd(repo, "rev-parse", "HEAD")
-                if sh_mb != head_sha.strip():
-                    default_base = sh_mb[:10]
-                    break
+    manifests = [
+        m
+        for m in ("package.json", "pyproject.toml", "requirements.txt", "Cargo.toml", "go.mod", "pom.xml", "Makefile", "Dockerfile")
+        if os.path.exists(os.path.join(repo, m))
+    ]
 
-    _, log_out, _ = git_cmd(repo, "log", "-n", "15", "--format=%h|%s|%an|%ad", "--date=short")
-    commits = []
-    for line in log_out.strip().splitlines():
-        parts = line.split("|", 3)
-        if len(parts) == 4:
-            commits.append({"short": parts[0], "subject": parts[1], "author": parts[2], "date": parts[3]})
+    readme_excerpt = ""
+    for rname in ("README.md", "README.rst", "README.txt", "README"):
+        rp = os.path.join(repo, rname)
+        if os.path.isfile(rp):
+            try:
+                readme_excerpt = open(rp, "r", encoding="utf-8", errors="replace").read(2400)
+                break
+            except Exception:
+                pass
 
-    has_existing = os.path.exists(os.path.join(repo, ".post-change-review", "state.json"))
     return {
-        "repo": repo,
-        "repoName": os.path.basename(repo),
-        "branch": current_branch,
-        "suggestedBase": default_base,
-        "suggestedHead": "HEAD",
-        "recentCommits": commits,
-        "hasExistingSession": has_existing,
+        "totalTrackedFiles": len(file_list),
+        "languages": languages[:6],
+        "topDirectories": sorted(top_dirs)[:18],
+        "manifests": manifests,
+        "readmeExcerpt": readme_excerpt,
+        "sampleTree": file_list[:160],
+    }
+
+
+def parse_junit_xml(xml_path):
+    try:
+        tree = ET.parse(xml_path)
+        root = tree.getroot()
+        suites = [root] if root.tag == "testsuite" else root.findall(".//testsuite")
+        if not suites and root.tag == "testsuites":
+            suites = [root]
+        tests = failures = errors = skipped = 0
+        time_sec = 0.0
+        failed_cases = []
+        for s in suites:
+            tests += int(s.attrib.get("tests", 0))
+            failures += int(s.attrib.get("failures", 0))
+            errors += int(s.attrib.get("errors", 0))
+            skipped += int(s.attrib.get("skipped", 0))
+            try:
+                time_sec += float(s.attrib.get("time", 0))
+            except ValueError:
+                pass
+        for tc in root.findall(".//testcase"):
+            fail_el = tc.find("failure") or tc.find("error")
+            if fail_el is not None:
+                failed_cases.append(
+                    {
+                        "name": f"{tc.attrib.get('classname', '')}.{tc.attrib.get('name', '')}".strip("."),
+                        "message": (fail_el.attrib.get("message") or (fail_el.text or "")[:200]).strip(),
+                    }
+                )
+        passed = max(0, tests - failures - errors - skipped)
+        return {
+            "kind": "junit",
+            "file": xml_path,
+            "total": tests,
+            "passed": passed,
+            "failed": failures + errors,
+            "skipped": skipped,
+            "durationSec": round(time_sec, 2),
+            "failedCases": failed_cases[:10],
+        }
+    except Exception:
+        return None
+
+
+def parse_coverage_xml(xml_path):
+    try:
+        tree = ET.parse(xml_path)
+        root = tree.getroot()
+        line_rate = root.attrib.get("line-rate")
+        pct = round(float(line_rate) * 100, 1) if line_rate is not None else None
+        per_file = {}
+        for cls in root.findall(".//class"):
+            fn = cls.attrib.get("filename")
+            lr = cls.attrib.get("line-rate")
+            if fn and lr is not None:
+                per_file[fn] = round(float(lr) * 100, 1)
+        return {"kind": "coverage-xml", "file": xml_path, "overallPct": pct, "perFile": per_file}
+    except Exception:
+        return None
+
+
+def parse_lcov(lcov_path):
+    try:
+        txt = open(lcov_path, "r", encoding="utf-8", errors="replace").read()
+        per_file = {}
+        cur = None
+        lf = lh = total_lf = total_lh = 0
+        for line in txt.splitlines():
+            if line.startswith("SF:"):
+                cur = line[3:].strip()
+                lf = lh = 0
+            elif line.startswith("LF:"):
+                lf = int(line[3:].strip() or 0)
+            elif line.startswith("LH:"):
+                lh = int(line[3:].strip() or 0)
+            elif line.startswith("end_of_record") and cur:
+                total_lf += lf
+                total_lh += lh
+                if lf > 0:
+                    per_file[cur] = round((lh / lf) * 100, 1)
+                cur = None
+        overall = round((total_lh / total_lf) * 100, 1) if total_lf > 0 else None
+        return {"kind": "lcov", "file": lcov_path, "overallPct": overall, "perFile": per_file}
+    except Exception:
+        return None
+
+
+def discover_passive_test_evidence(repo):
+    """Passively inspects the repository for existing test reports, coverage artifacts, CI configs, and agent logs."""
+    reports = []
+    coverage = []
+    ci_workflows = []
+    logs = []
+
+    # 1. JUnit / test result XMLs
+    for pat in ("**/junit*.xml", "**/test-results/**/*.xml", "**/pytest*.xml", "test-report.xml"):
+        for p in glob.glob(os.path.join(repo, pat), recursive=True)[:6]:
+            parsed = parse_junit_xml(p)
+            if parsed:
+                parsed["file"] = os.path.relpath(p, repo)
+                reports.append(parsed)
+
+    # 2. Coverage XML / LCOV / JSON summary
+    for pat in ("coverage.xml", "**/coverage.xml", "**/cobertura*.xml"):
+        for p in glob.glob(os.path.join(repo, pat), recursive=True)[:4]:
+            parsed = parse_coverage_xml(p)
+            if parsed:
+                parsed["file"] = os.path.relpath(p, repo)
+                coverage.append(parsed)
+
+    for pat in ("lcov.info", "**/lcov.info", "coverage/lcov.info"):
+        for p in glob.glob(os.path.join(repo, pat), recursive=True)[:4]:
+            parsed = parse_lcov(p)
+            if parsed:
+                parsed["file"] = os.path.relpath(p, repo)
+                coverage.append(parsed)
+
+    # 3. Existing PCR state.json if an AI agent recorded Stage 3 earlier
+    pcr_state = os.path.join(repo, ".post-change-review", "state.json")
+    agent_recorded = None
+    if os.path.isfile(pcr_state):
+        try:
+            st = json.load(open(pcr_state, "r", encoding="utf-8"))
+            if st.get("stage3"):
+                agent_recorded = st["stage3"]
+        except Exception:
+            pass
+
+    # 4. CI/CD workflow definitions (.github/workflows, .gitlab-ci.yml)
+    wf_dir = os.path.join(repo, ".github", "workflows")
+    if os.path.isdir(wf_dir):
+        for fn in sorted(os.listdir(wf_dir)):
+            if fn.endswith((".yml", ".yaml")):
+                fp = os.path.join(wf_dir, fn)
+                txt = open(fp, "r", encoding="utf-8", errors="replace").read(8000)
+                run_cmds = [m.group(1).strip() for m in re.finditer(r"^\s*run:\s*(.+)$", txt, re.MULTILINE)]
+                ci_workflows.append(
+                    {
+                        "file": f".github/workflows/{fn}",
+                        "commands": [c for c in run_cmds if c and not c.startswith("|")][:8],
+                    }
+                )
+    gitlab_ci = os.path.join(repo, ".gitlab-ci.yml")
+    if os.path.isfile(gitlab_ci):
+        ci_workflows.append({"file": ".gitlab-ci.yml", "commands": []})
+
+    # 5. Any recent test log files
+    for pat in ("*test*.log", "pytest.log", ".post-change-review/*.log", "logs/*test*.log"):
+        for p in glob.glob(os.path.join(repo, pat))[:4]:
+            if os.path.isfile(p):
+                tail = open(p, "r", encoding="utf-8", errors="replace").read()[-2500:]
+                logs.append({"file": os.path.relpath(p, repo), "excerpt": tail})
+
+    return {
+        "reports": reports,
+        "coverage": coverage,
+        "agentRecorded": agent_recorded,
+        "ciWorkflows": ci_workflows,
+        "logs": logs,
+    }
+
+
+def load_full_review_bundle(repo, base, head="HEAD"):
+    preview = preview_diff_range(repo, base, head)
+    if head == "WORKTREE":
+        _, raw_diff, _ = git_cmd(repo, "diff", base, timeout=30)
+    else:
+        _, raw_diff, _ = git_cmd(repo, "diff", base, head, timeout=30)
+
+    # Fetch full HEAD (or worktree) contents of changed non-binary files (up to 15 files) for rich explanations & Q&A
+    file_contexts = {}
+    for f in preview["files"][:18]:
+        path = f["path"]
+        if f["change"] == "D":
+            continue
+        if head == "WORKTREE":
+            disk_p = os.path.join(repo, path)
+            if os.path.isfile(disk_p):
+                try:
+                    file_contexts[path] = open(disk_p, "r", encoding="utf-8", errors="replace").read(18000)
+                except Exception:
+                    pass
+        else:
+            rc, content, _ = git_cmd(repo, "show", f"{head}:{path}")
+            if rc == 0:
+                file_contexts[path] = content[:18000]
+
+    return {
+        "sourceType": "local-git",
+        "preview": preview,
+        "rawDiff": raw_diff,
+        "repoOverview": detect_repo_overview(repo),
+        "testEvidence": discover_passive_test_evidence(repo),
+        "fileContexts": file_contexts,
     }
 
 
@@ -313,12 +455,7 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         if self.path.startswith("/api/"):
-            sys.stderr.write(f"[PCR API] {self.command} {self.path} -> {args[1] if len(args) > 1 else ''}\n")
-
-    def end_headers(self):
-        if not self.path.startswith("/api/"):
-            self.send_header("Cache-Control", "no-cache")
-        super().end_headers()
+            sys.stderr.write(f"[Studio] {self.command} {self.path}\n")
 
     def _send_json(self, status, data):
         body = json.dumps(data).encode("utf-8")
@@ -330,9 +467,14 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_json(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+        n = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(n).decode("utf-8") if n > 0 else "{}"
         return json.loads(raw or "{}")
+
+    def end_headers(self):
+        if not self.path.startswith("/api/"):
+            self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
 
     def _github_proxy(self, parsed):
         """Read-only GET proxy to api.github.com using the local GITHUB_TOKEN / `gh auth token`."""
@@ -362,25 +504,71 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _bedrock_proxy(self, body):
+        """Forward a Bedrock Converse call (browsers can't call bedrock-runtime directly: no CORS)."""
+        host = self.headers.get("Host", "").split(":")[0]
+        origin = self.headers.get("Origin")
+        if host not in ("127.0.0.1", "localhost") or (origin and urllib.parse.urlparse(origin).hostname not in ("127.0.0.1", "localhost")):
+            return self._send_json(403, {"error": "Forbidden origin"})
+        endpoint = (body.get("endpoint") or "").strip().rstrip("/")
+        model = (body.get("model") or "").strip()
+        token = (body.get("token") or "").strip()
+        if not re.fullmatch(r"https://bedrock-runtime(-fips)?\.[a-z0-9-]+\.amazonaws\.com(\.cn)?", endpoint):
+            return self._send_json(400, {"error": "Endpoint must look like https://bedrock-runtime.<region>.amazonaws.com"})
+        if not model or not token:
+            return self._send_json(400, {"error": "Model ID and Bedrock API key are required"})
+        url = f"{endpoint}/model/{urllib.parse.quote(model, safe='')}/converse"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body.get("payload") or {}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json", "Authorization": f"Bearer {token}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                status, raw = r.status, r.read()
+        except urllib.error.HTTPError as e:
+            status, raw = e.code, e.read()
+        except Exception as exc:
+            return self._send_json(502, {"error": f"Bedrock request failed: {exc}"})
+        try:
+            return self._send_json(status, json.loads(raw.decode("utf-8")))
+        except Exception:
+            return self._send_json(status, {"error": raw.decode("utf-8", "replace")[:300]})
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+
         if parsed.path.startswith("/api/github/"):
             return self._github_proxy(parsed)
+
         if parsed.path == "/api/health":
-            info = {"ok": True, "mode": "server", "defaultRepo": self.default_repo, "githubProxy": bool(github_token())}
+            resp = {"ok": True, "defaultRepo": self.default_repo, "githubProxy": bool(github_token())}
             if self.default_repo:
                 try:
-                    info["repoInfo"] = inspect_repo(self.default_repo)
-                except Exception:
-                    pass
-            return self._send_json(200, info)
+                    repo = resolve_git_repo(self.default_repo)
+                    resp["history"] = get_commit_history(repo, limit=30)
+                except Exception as exc:
+                    resp["repoError"] = str(exc)
+            return self._send_json(200, resp)
 
-        if parsed.path == "/api/review/load":
-            qs = urllib.parse.parse_qs(parsed.query)
-            repo = qs.get("repo", [self.default_repo or "."])[0]
+        if parsed.path == "/api/repo/file":
             try:
-                payload = assemble_session_payload(repo)
-                return self._send_json(200, payload)
+                repo = resolve_git_repo(qs.get("repo", [self.default_repo or "."])[0])
+                rel_path = qs.get("path", [""])[0]
+                ref = qs.get("ref", ["HEAD"])[0]
+                if not rel_path or ".." in rel_path.split("/"):
+                    return self._send_json(400, {"error": "Invalid file path"})
+                if ref == "WORKTREE":
+                    full_p = os.path.join(repo, rel_path)
+                    content = open(full_p, "r", encoding="utf-8", errors="replace").read(40000)
+                else:
+                    rc, content, err = git_cmd(repo, "show", f"{ref}:{rel_path}")
+                    if rc != 0:
+                        return self._send_json(404, {"error": err.strip() or "File not found at ref"})
+                    content = content[:40000]
+                return self._send_json(200, {"path": rel_path, "ref": ref, "content": content})
             except Exception as exc:
                 return self._send_json(400, {"error": str(exc)})
 
@@ -391,189 +579,61 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
         try:
             body = self._read_json()
         except Exception as exc:
-            return self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+            return self._send_json(400, {"error": f"Bad JSON: {exc}"})
 
-        if parsed.path == "/api/repo/inspect":
+        if parsed.path == "/api/llm/bedrock":
+            return self._bedrock_proxy(body)
+
+        if parsed.path == "/api/repo/history":
             try:
-                res = inspect_repo(body.get("repo") or self.default_repo or ".")
-                return self._send_json(200, res)
+                repo = resolve_git_repo(body.get("repo") or self.default_repo or ".")
+                limit = int(body.get("limit") or 30)
+                return self._send_json(200, get_commit_history(repo, limit=limit))
             except Exception as exc:
                 return self._send_json(400, {"error": str(exc)})
 
-        if parsed.path == "/api/review/init":
-            repo = os.path.abspath(os.path.expanduser(body.get("repo") or self.default_repo or "."))
-            base = (body.get("base") or "HEAD~1").strip()
-            head = (body.get("head") or "HEAD").strip()
-            rc, out, err = run_cmd([sys.executable, PCR_SCRIPT, "init", repo, base, head], cwd=APP_ROOT)
-            if rc != 0:
-                return self._send_json(400, {"error": (err or out).strip() or "pcr.py init failed"})
+        if parsed.path == "/api/repo/preview":
             try:
-                payload = assemble_session_payload(repo)
-                return self._send_json(200, payload)
+                repo = resolve_git_repo(body.get("repo") or self.default_repo or ".")
+                base = (body.get("base") or "HEAD~1").strip()
+                head = (body.get("head") or "HEAD").strip()
+                return self._send_json(200, preview_diff_range(repo, base, head))
             except Exception as exc:
-                return self._send_json(500, {"error": str(exc)})
+                return self._send_json(400, {"error": str(exc)})
 
-        if parsed.path == "/api/review/stage1":
-            repo = os.path.abspath(os.path.expanduser(body.get("repo") or self.default_repo or "."))
-            od = os.path.join(repo, ".post-change-review")
-            state_path = os.path.join(od, "state.json")
-            if not os.path.exists(state_path):
-                return self._send_json(400, {"error": "Session not initialized; run init first."})
-            diff_md = body.get("diffComponentMd") or ""
-            with open(os.path.join(od, "diff.component.md"), "w", encoding="utf-8") as f:
-                f.write(diff_md)
+        if parsed.path == "/api/repo/load":
+            try:
+                repo = resolve_git_repo(body.get("repo") or self.default_repo or ".")
+                base = (body.get("base") or "HEAD~1").strip()
+                head = (body.get("head") or "HEAD").strip()
+                return self._send_json(200, load_full_review_bundle(repo, base, head))
+            except Exception as exc:
+                return self._send_json(400, {"error": str(exc)})
 
-            state = json.load(open(state_path, "r", encoding="utf-8"))
-            if isinstance(body.get("components"), list):
-                state["components"] = body["components"]
-                json.dump(state, open(state_path, "w", encoding="utf-8"), indent=1)
-
-            rc, gate_out, gate_err = run_cmd([sys.executable, PCR_SCRIPT, "gate", "2", "--repo", repo], cwd=APP_ROOT)
-            return self._send_json(
-                200,
-                {
-                    "ok": rc == 0,
-                    "gateOutput": (gate_out or gate_err).strip(),
-                    "gates": evaluate_gates_from_disk(repo, od, state),
-                    "components": state["components"],
-                },
-            )
-
-        if parsed.path == "/api/review/mark2":
-            repo = os.path.abspath(os.path.expanduser(body.get("repo") or self.default_repo or "."))
-            comp = body.get("component")
-            skip = bool(body.get("skip"))
-            note = body.get("note") or ""
-            status = body.get("status")
-
-            od = os.path.join(repo, ".post-change-review")
-            state_path = os.path.join(od, "state.json")
-            if status == "pending":
-                state = json.load(open(state_path, "r", encoding="utf-8"))
-                for c in state.get("components", []):
-                    if c["path"] == comp:
-                        c["status"] = "pending"
-                json.dump(state, open(state_path, "w", encoding="utf-8"), indent=1)
-                msg = f"Reset {comp} to pending"
-            else:
-                cmd = [sys.executable, PCR_SCRIPT, "mark", "2", comp, "--repo", repo, "--note", note]
-                if skip:
-                    cmd.append("--skip")
-                rc, out, err = run_cmd(cmd, cwd=APP_ROOT)
-                if rc != 0:
-                    return self._send_json(400, {"error": (err or out).strip()})
-                msg = out.strip()
-                state = json.load(open(state_path, "r", encoding="utf-8"))
-
-            return self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "message": msg,
-                    "components": state.get("components", []),
-                    "gates": evaluate_gates_from_disk(repo, od, state),
-                },
-            )
-
-        if parsed.path == "/api/review/stage3":
-            repo = os.path.abspath(os.path.expanduser(body.get("repo") or self.default_repo or "."))
-            cmd_str = (body.get("cmd") or "").strip()
-            verdict = (body.get("verdict") or "Recorded").strip()
-            cov = (body.get("cov") or "").strip()
-            run_verify = bool(body.get("verify", True))
-
-            if not cmd_str:
-                return self._send_json(400, {"error": "Test command is required."})
-
-            mark_cmd = [
-                sys.executable,
-                PCR_SCRIPT,
-                "mark",
-                "3",
-                "--tests",
-                verdict,
-                "--cmd",
-                cmd_str,
-                "--cov",
-                cov,
-                "--repo",
-                repo,
-            ]
-            rc_m, out_m, err_m = run_cmd(mark_cmd, cwd=APP_ROOT)
-            if rc_m != 0:
-                return self._send_json(400, {"error": (err_m or out_m).strip()})
-
-            verify_output = out_m.strip()
-            verify_ok = False
-            if run_verify:
-                rc_v, out_v, err_v = run_cmd(
-                    [sys.executable, PCR_SCRIPT, "verify3", "--repo", repo, "--timeout", "120"],
-                    cwd=APP_ROOT,
-                    timeout=130,
-                )
-                verify_output = ((out_v or "") + "\n" + (err_v or "")).strip()
-                verify_ok = rc_v == 0
-
-            od = os.path.join(repo, ".post-change-review")
-            state = json.load(open(os.path.join(od, "state.json"), "r", encoding="utf-8"))
-            if verify_ok and state.get("stage3", {}).get("verify_tail"):
-                state["stage3"]["verdict"] = state["stage3"]["verify_tail"]
-                json.dump(state, open(os.path.join(od, "state.json"), "w", encoding="utf-8"), indent=1)
-
-            return self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "verified": verify_ok,
-                    "output": verify_output,
-                    "stage3": state.get("stage3", {}),
-                    "gates": evaluate_gates_from_disk(repo, od, state),
-                },
-            )
-
-        if parsed.path == "/api/review/report":
-            repo = os.path.abspath(os.path.expanduser(body.get("repo") or self.default_repo or "."))
-            od = os.path.join(repo, ".post-change-review")
-            os.makedirs(od, exist_ok=True)
-            report_md = body.get("postChangeReviewMd") or ""
-            report_path = os.path.join(od, "post-change-review.md")
-            with open(report_path, "w", encoding="utf-8") as f:
-                f.write(report_md)
-            rc_g, out_g, err_g = run_cmd([sys.executable, PCR_SCRIPT, "gate", "4", "--repo", repo], cwd=APP_ROOT)
-            return self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "savedTo": report_path,
-                    "gate4Passed": rc_g == 0,
-                    "gateMessage": (out_g or err_g).strip(),
-                },
-            )
-
-        return self._send_json(404, {"error": f"Unknown endpoint {parsed.path}"})
+        return self._send_json(404, {"error": f"Unknown route {parsed.path}"})
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Post-Code Review Studio — Local Git & PCR Server")
-    ap.add_argument("--repo", default=None, help="Optional path to a target git repository")
-    ap.add_argument("--host", default="127.0.0.1", help="Bind address (use 0.0.0.0 inside Docker)")
-    ap.add_argument("--port", type=int, default=8420, help="HTTP port (default: 8420)")
-    ap.add_argument("--open", action="store_true", help="Open browser on launch")
+    ap = argparse.ArgumentParser(description="Post-Code Review Studio v3 — Local Git & Learning Companion Server")
+    ap.add_argument("--repo", default=".", help="Path to target Git repository (default: current directory)")
+    ap.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=8420, help="Port (default: 8420)")
+    ap.add_argument("--open", action="store_true", help="Open browser automatically")
     args = ap.parse_args()
 
     default_repo = os.path.abspath(os.path.expanduser(args.repo)) if args.repo else None
     handler = functools.partial(StudioHandler, default_repo=default_repo)
-    server = http.server.ThreadingHTTPServer((args.host, args.port), handler)
+    srv = http.server.ThreadingHTTPServer((args.host, args.port), handler)
     url = f"http://{args.host if args.host != '0.0.0.0' else '127.0.0.1'}:{args.port}"
-    print(f"Post-Code Review Studio running at {url}")
+    print(f"Code Review Studio v3 running at {url}")
     if default_repo:
-        print(f"Default repository: {default_repo}")
+        print(f"Target repository: {default_repo}")
     if args.open:
         webbrowser.open(url)
     try:
-        server.serve_forever()
+        srv.serve_forever()
     except KeyboardInterrupt:
-        print("\nStopped.")
+        print("\nShutting down.")
 
 
 if __name__ == "__main__":

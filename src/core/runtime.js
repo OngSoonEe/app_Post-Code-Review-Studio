@@ -1,4 +1,4 @@
-let mermaidSeq = 0;
+let mmdCounter = 0;
 
 export function configureRuntimes(theme = "light") {
   if (window.mermaid) {
@@ -16,46 +16,31 @@ export function configureRuntimes(theme = "light") {
 }
 
 export async function renderMermaid(code) {
-  if (!window.mermaid) {
-    throw new Error("Mermaid runtime unavailable.");
-  }
+  if (!window.mermaid) throw new Error("Mermaid runtime unavailable.");
   const src = (code || "").trim();
   if (!src) {
-    return `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="60"><text x="16" y="34" fill="#71717a" font-size="12" font-family="monospace">No diagram content</text></svg>`;
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="60"><text x="14" y="34" fill="#6b7280" font-size="12" font-family="monospace">No diagram</text></svg>`;
   }
-  mermaidSeq += 1;
-  const id = `mmd-${Date.now()}-${mermaidSeq}`;
+  mmdCounter += 1;
+  const id = `mmd-${Date.now()}-${mmdCounter}`;
   const { svg } = await window.mermaid.render(id, src);
   return svg;
 }
 
-export async function renderMarkdownDocument(mdText, container) {
-  if (!container) return;
+export function renderMarkdownHtml(mdText) {
   const html = window.marked ? window.marked.parse(mdText || "") : `<pre>${escapeHtml(mdText || "")}</pre>`;
-  container.innerHTML = window.DOMPurify ? window.DOMPurify.sanitize(html) : html;
+  return window.DOMPurify ? window.DOMPurify.sanitize(html) : html;
+}
 
-  const blocks = container.querySelectorAll("pre code");
-  for (const block of blocks) {
-    const raw = block.textContent.trim();
-    const isMermaid =
-      block.classList.contains("language-mermaid") ||
-      raw.startsWith("C4Component") ||
-      raw.startsWith("flowchart ") ||
-      raw.startsWith("sequenceDiagram");
-
-    if (isMermaid) {
-      const box = document.createElement("div");
-      box.style.cssText = "padding:16px;background:var(--bg-code);border:1px solid var(--border);border-radius:6px;margin:12px 0;overflow-x:auto;";
-      try {
-        box.innerHTML = await renderMermaid(raw);
-      } catch (err) {
-        box.innerHTML = `<pre style="color:var(--red-fg);margin:0;">Diagram syntax error: ${escapeHtml(err.message)}</pre>`;
-      }
-      block.parentElement.replaceWith(box);
-    } else if (window.hljs) {
-      window.hljs.highlightElement(block);
+export function highlightCodeBlocks(rootEl) {
+  if (!rootEl || !window.hljs) return;
+  rootEl.querySelectorAll("pre code").forEach((el) => {
+    try {
+      window.hljs.highlightElement(el);
+    } catch {
+      // ignore
     }
-  }
+  });
 }
 
 export function downloadFile(filename, content, mime = "text/plain;charset=utf-8") {
@@ -68,14 +53,6 @@ export function downloadFile(filename, content, mime = "text/plain;charset=utf-8
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-export async function copyText(text) {
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-    return true;
-  }
-  return false;
 }
 
 export function escapeHtml(val) {

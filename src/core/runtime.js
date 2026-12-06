@@ -1,76 +1,65 @@
-let mermaidCounter = 0;
+let mermaidSeq = 0;
 
-export function initRuntimes(theme = "dark") {
+export function configureRuntimes(theme = "light") {
   if (window.mermaid) {
     window.mermaid.initialize({
       startOnLoad: false,
       securityLevel: "loose",
-      theme: theme === "light" ? "default" : "dark",
-      fontFamily: "Inter, system-ui, sans-serif",
+      theme: theme === "dark" ? "dark" : "neutral",
+      fontFamily: '"Inter", -apple-system, BlinkMacSystemFont, sans-serif',
       flowchart: { htmlLabels: true, curve: "basis" }
     });
   }
-
   if (window.marked) {
-    window.marked.setOptions({
-      gfm: true,
-      breaks: false
-    });
+    window.marked.setOptions({ gfm: true, breaks: false });
   }
 }
 
-export async function renderMermaidSvg(code) {
+export async function renderMermaid(code) {
   if (!window.mermaid) {
-    throw new Error("Mermaid runtime not loaded from CDN.");
+    throw new Error("Mermaid runtime unavailable.");
   }
-  const clean = (code || "").trim();
-  if (!clean) {
-    return `<svg xmlns="http://www.w3.org/2000/svg" width="360" height="80"><text x="20" y="45" fill="#94a3b8" font-family="monospace">Empty Mermaid diagram</text></svg>`;
+  const src = (code || "").trim();
+  if (!src) {
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="60"><text x="16" y="34" fill="#71717a" font-size="12" font-family="monospace">No diagram content</text></svg>`;
   }
-  mermaidCounter += 1;
-  const id = `pcr-mermaid-${Date.now()}-${mermaidCounter}`;
-  const { svg } = await window.mermaid.render(id, clean);
+  mermaidSeq += 1;
+  const id = `mmd-${Date.now()}-${mermaidSeq}`;
+  const { svg } = await window.mermaid.render(id, src);
   return svg;
 }
 
-export async function renderMarkdownWithMermaid(markdownText, targetEl) {
-  if (!targetEl) return;
-  const rawHtml = window.marked ? window.marked.parse(markdownText || "") : `<pre>${escapeHtml(markdownText || "")}</pre>`;
-  const safeHtml = window.DOMPurify ? window.DOMPurify.sanitize(rawHtml) : rawHtml;
-  targetEl.innerHTML = safeHtml;
+export async function renderMarkdownDocument(mdText, container) {
+  if (!container) return;
+  const html = window.marked ? window.marked.parse(mdText || "") : `<pre>${escapeHtml(mdText || "")}</pre>`;
+  container.innerHTML = window.DOMPurify ? window.DOMPurify.sanitize(html) : html;
 
-  const codeBlocks = targetEl.querySelectorAll("pre code");
-  for (const block of codeBlocks) {
+  const blocks = container.querySelectorAll("pre code");
+  for (const block of blocks) {
+    const raw = block.textContent.trim();
     const isMermaid =
       block.classList.contains("language-mermaid") ||
-      block.textContent.trim().startsWith("flowchart ") ||
-      block.textContent.trim().startsWith("sequenceDiagram") ||
-      block.textContent.trim().startsWith("C4");
+      raw.startsWith("C4Component") ||
+      raw.startsWith("flowchart ") ||
+      raw.startsWith("sequenceDiagram");
 
     if (isMermaid) {
-      const pre = block.parentElement;
-      const wrapper = document.createElement("div");
-      wrapper.className = "mermaid-inline-render";
-      wrapper.style.padding = "14px";
-      wrapper.style.background = "var(--bg-code)";
-      wrapper.style.border = "1px solid var(--border-subtle)";
-      wrapper.style.borderRadius = "8px";
-      wrapper.style.margin = "12px 0";
-      wrapper.style.overflowX = "auto";
+      const box = document.createElement("div");
+      box.style.cssText = "padding:16px;background:var(--bg-code);border:1px solid var(--border);border-radius:6px;margin:12px 0;overflow-x:auto;";
       try {
-        wrapper.innerHTML = await renderMermaidSvg(block.textContent);
+        box.innerHTML = await renderMermaid(raw);
       } catch (err) {
-        wrapper.innerHTML = `<pre style="color:var(--removed)">Mermaid syntax error: ${escapeHtml(err.message)}</pre>`;
+        box.innerHTML = `<pre style="color:var(--red-fg);margin:0;">Diagram syntax error: ${escapeHtml(err.message)}</pre>`;
       }
-      pre.replaceWith(wrapper);
+      block.parentElement.replaceWith(box);
     } else if (window.hljs) {
       window.hljs.highlightElement(block);
     }
   }
 }
 
-export function downloadBlob(filename, content, mimeType = "text/plain;charset=utf-8") {
-  const blob = content instanceof Blob ? content : new Blob([content], { type: mimeType });
+export function downloadFile(filename, content, mime = "text/plain;charset=utf-8") {
+  const blob = content instanceof Blob ? content : new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -81,33 +70,16 @@ export function downloadBlob(filename, content, mimeType = "text/plain;charset=u
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function exportSvgAsPng(svgElement, filename = "diagram.png") {
-  if (!svgElement) return;
-  const serializer = new XMLSerializer();
-  const svgStr = serializer.serializeToString(svgElement);
-  const svgBlob = new Blob([svgStr], { type: "image/svg+xml;charset=utf-8" });
-  const url = URL.createObjectURL(svgBlob);
-  const img = new Image();
-  img.onload = () => {
-    const bbox = svgElement.getBoundingClientRect();
-    const scale = 2;
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(800, Math.round(bbox.width * scale));
-    canvas.height = Math.max(500, Math.round(bbox.height * scale));
-    const ctx = canvas.getContext("2d");
-    ctx.fillStyle = "#0b0f17";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    canvas.toBlob((pngBlob) => {
-      if (pngBlob) downloadBlob(filename, pngBlob, "image/png");
-      URL.revokeObjectURL(url);
-    });
-  };
-  img.src = url;
+export async function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return true;
+  }
+  return false;
 }
 
-export function escapeHtml(str) {
-  return String(str ?? "")
+export function escapeHtml(val) {
+  return String(val ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")

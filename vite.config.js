@@ -1,13 +1,18 @@
-import { defineConfig } from 'vite';
+import { defineConfig } from "vite";
 
 export default defineConfig({
-  base: './',
+  base: "./",
   server: {
     port: 5173,
-    open: true
+    proxy: {
+      "/api": {
+        target: "http://127.0.0.1:8420",
+        changeOrigin: true
+      }
+    }
   },
   build: {
-    outDir: 'dist',
-    target: 'es2022'
+    outDir: "dist",
+    target: "es2022"
   }
 });

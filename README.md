@@ -1,66 +1,66 @@
-# Post-Code Review (PCR) Studio
+# Post-Code Review Studio
 
-Modular web application and Python stage-gate orchestrator for structured post-change code reviews — combining **C4 architectural diff diagrams** (`c4-diff`), **human reading-order diff walkthroughs** (`diff-walkthrough`), and **differential security & test-coverage verification** (`differential-review`).
+A linear, stage-gated code verification studio and CLI orchestrator for reviewing AI-agent or human code changes:
 
----
-
-## Repository Architecture
-
-```text
-app_Post-Code-Review-Studio/
-├── index.html                        # App shell & CDN runtimes (Mermaid, Marked, DOMPurify, Highlight.js, JSZip)
-├── package.json                      # Optional Vite dev/build scripts
-├── vite.config.js                    # Vite config with relative base ('./') for GitHub Pages
-├── .github/workflows/deploy.yml      # Automatic GitHub Pages deployment on push to main
-├── src/
-│   ├── main.js                       # Application bootstrap, event routing & local bridge auto-discovery
-│   ├── styles/                       # Modular CSS (variables, layout, components, unified/split diff)
-│   ├── core/
-│   │   ├── state.js                  # Reactive store, localStorage persistence & Stage 1-2-3 gate evaluator
-│   │   ├── runtime.js                # Mermaid SVG/PNG renderer & Markdown+Mermaid sanitizer
-│   │   ├── diffParser.js             # Unified/Split Git diff parser & file-role heuristic classifier
-│   │   ├── artifactImporter.js       # Loader for .zip, .post-change-review/state.json, .md & .diff
-│   │   └── aiOrchestrator.js         # Optional Gemini API client for live review generation
-│   ├── components/
-│   │   ├── mermaidViewer.js          # Interactive pan/zoom/fit/export Mermaid canvas + live editor
-│   │   ├── diffViewer.js             # Unified & Split hunk renderer with key/subtle/concern annotations
-│   │   └── modals.js                 # New Diff Review, Artifact Import & pcr.py CLI helper modals
-│   ├── views/                        # 5 Stage-aligned UI views (Overview, C4, Walkthrough, Security, Artifacts)
-│   └── data/sampleWorkspaces.js      # Built-in sample PR workspaces
-├── orchestrator/                     # Mechanical CLI spine (`pcr.py`) & orchestrator skill definition
-├── skills/                           # Upstream sub-skills (`c4-diff`, `diff-walkthrough`, `differential-review`)
-└── tools/
-    └── pcr_studio_bridge.py          # Zero-dependency Python server bridging `.post-change-review/` to the UI
-```
+1. **Stage 1 — Architecture & Scope (`c4-diff` + `walkthrough` reading order)**: Inspect traceable before/after/diff C4 component diagrams, confirm or reorder the human reading-order queue (`foundation → core → wiring → ui`), and descope non-essential files.
+2. **Stage 2 — Component-by-Component Walkthrough (`diff-walkthrough` + `differential-review`)**: Step through one component at a time (`[` / `]` keyboard navigation) with depth control (`skim`, `standard`, `deep`, `teaching`), unified/split diffs, inline `key`/`subtle`/`concern` callouts, caller blast radius, and per-component pause notes (`pcr.py mark 2`).
+3. **Stage 3 — Test Reality (`pcr.py mark 3` & `verify3`)**: Map modified symbols against test files, flag rewritten test assertions, and execute or verify the scoped test command.
+4. **Stage 4 — Final Report (`post-change-review.md`)**: Answer *What changed? Was it done correctly? What do the tests actually cover?* and save/export `post-change-review.md` and `state.json`.
 
 ---
 
-## Quick Start
+## Deployment & Usage Modes
 
-### Option 1: Zero-Build Python Server + Live Repo Bridge (Recommended Locally)
-Requires only Python 3.8+ (zero `npm` packages needed):
+### 1. Local Git + CLI Server (Full Read/Write + Test Execution)
+Requires only Python 3.9+ and `git` (zero `pip` or `npm` packages needed):
 
 ```bash
-# Initialize a review ledger on any local git repo
-python3 orchestrator/pcr.py init /path/to/your-repo main HEAD
-
-# Launch PCR Studio connected to your repo's .post-change-review/ directory
-python3 tools/pcr_studio_bridge.py --repo /path/to/your-repo --port 8080 --open
+python3 server.py --repo /path/to/your/git-repo --open
 ```
 
-### Option 2: Vite Frontend Dev Server / Production Bundle
-If you want hot-module replacement (HMR) or a minified `dist/` bundle:
+- Executes `orchestrator/pcr.py init`, `gate`, `mark 2`, `mark 3`, and `verify3` directly against `<repo>/.post-change-review/`.
+- Computes live caller counts (`git grep`) and prior commit context (`git log`).
+
+### 2. Docker Self-Hosted Deployment
+
+```bash
+TARGET_REPO=/path/to/your/git-repo docker compose up --build
+# Open http://127.0.0.1:8420
+```
+
+### 3. Static Web Deployment (GitHub Pages / Vercel / Netlify)
+Pushing to `main` automatically deploys via `.github/workflows/deploy.yml`. When hosted statically without a backend server, PCR Studio supports:
+- **GitHub PR / Compare / Commit URLs**: Paste `https://github.com/owner/repo/pull/123` or `owner/repo#123` (supports private repos via optional GitHub PAT in Settings, plus shareable `?gh=owner/repo#123` URLs).
+- **Direct `.post-change-review` Folder Sync**: Read and write `state.json`, `diff.component.md`, and `post-change-review.md` directly on local disk via the browser File System Access API.
+- **Unified Diff / Patch Upload**: Paste `git diff main...HEAD` or upload `.diff`/`.patch`/`.zip` files.
+
+### 4. Frontend Development with Vite (Optional)
 
 ```bash
 npm install
-npm run dev       # Starts Vite dev server at http://localhost:5173
-npm run build     # Outputs optimized bundle to dist/
+python3 server.py --port 8420 &   # Optional API backend
+npm run dev                       # Vite dev server on http://localhost:5173 (proxies /api to :8420)
+npm run build                     # Production bundle into dist/
 ```
 
-### Option 3: GitHub Pages
-Push to `main` — `.github/workflows/deploy.yml` automatically publishes the application to GitHub Pages with zero build configuration required.
-
 ---
+
+## Repository Structure
+
+```text
+├── index.html                    # Clean application shell
+├── server.py                     # Zero-dependency Python HTTP + Git + pcr.py backend
+├── Dockerfile & docker-compose.yml
+├── Makefile & package.json & vite.config.js
+├── orchestrator/                 # Mechanical CLI spine (`pcr.py`) & `SKILL.md`
+├── skills/                       # `c4-diff`, `diff-walkthrough`, `differential-review`
+└── src/
+    ├── main.js                   # Linear 4-stage pipeline router & keyboard shortcuts
+    ├── styles/                   # Minimalist light/dark design system (tokens, shell, review)
+    ├── core/                     # Deterministic diff/C4/risk analyzer, GitHub/FS/API connectors & store
+    ├── components/               # Pan/zoom Mermaid canvas, Unified/Split diff table & Settings modal
+    └── views/                    # Intake -> Stage 1 -> Stage 2 -> Stage 3 -> Stage 4 views
+```
 
 ## Licenses
 
